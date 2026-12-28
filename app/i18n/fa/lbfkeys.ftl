@@ -1,0 +1,14 @@
+app-title = LBF Keys
+tray-tip = LBF Keys — نمایش کلیدها
+menu-pause = توقف
+menu-resume = ادامه
+menu-typing = نمایش متن تایپ‌شده
+menu-mouse = نمایش دکمه‌های موس
+menu-top = جایگاه: بالا
+menu-bottom = جایگاه: پایین
+menu-exit = خروج
+mouse-left = کلیک چپ
+mouse-right = کلیک راست
+mouse-middle = کلیک وسط
+mouse-wheel = چرخ موس
+started = LBF Keys کلیدهای شما را نمایش می‌دهد. برای توقف یا خروج روی نماد کنار ساعت راست‌کلیک کنید.

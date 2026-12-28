@@ -1,0 +1,14 @@
+app-title = LBF Keys
+tray-tip = LBF Keys — showing keystrokes
+menu-pause = Pause
+menu-resume = Resume
+menu-typing = Show typed text
+menu-mouse = Show mouse buttons
+menu-top = Position: top
+menu-bottom = Position: bottom
+menu-exit = Exit
+mouse-left = Left click
+mouse-right = Right click
+mouse-middle = Middle click
+mouse-wheel = Wheel
+started = LBF Keys is showing your keystrokes. Right-click the tray icon to pause or exit.

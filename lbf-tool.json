@@ -1,0 +1,8 @@
+{
+  "name": "LBF Keys",
+  "exe": "lbfkeys",
+  "package": "lbf-keys",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Keys"
+}
