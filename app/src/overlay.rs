@@ -2,6 +2,8 @@
 //! Click-through, top-most overlay that shows recent key combinations as bubbles.
 
 use crate::WINDOW_CLASS;
+use crate::field::{Field, Watcher};
+use crate::press::{self, Press, Shown};
 use lbf_core::{AppPaths, settings as cfg};
 use lbf_i18n::tr;
 use lbf_ui::layout::Rect;
@@ -9,6 +11,7 @@ use lbf_ui::tray::{self, TrayIcon};
 use lbf_ui::window::{self, WindowSpec};
 use lbf_ui::{Handler, Win};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -20,7 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const MSG_KEY: u32 = lbf_ui::WM_TOOL + 1;
 const MSG_MOUSE: u32 = lbf_ui::WM_TOOL + 2;
 const MSG_TRAY: u32 = lbf_ui::WM_TOOL + 3;
+const MSG_FIELD: u32 = lbf_ui::WM_TOOL + 4;
 const TIMER_FADE: usize = 1;
+const TIMER_FIELD: usize = 2;
 const SHOW_FOR: Duration = Duration::from_millis(2500);
 const KEY_COLOR: COLORREF = COLORREF(0x0001_0101); // transparent colour key
 
@@ -45,19 +50,52 @@ struct Bubble {
     at: Instant,
 }
 
+/// Waits to be shown, in the order of typing.
+struct Waiting {
+    /// The question whether this is typed into a password field; None for keys, which are shown anyway.
+    question: Option<u64>,
+    shown: Shown,
+    /// See `App::moves`.
+    moves: u32,
+    fg: HWND,
+}
+
 struct App {
     paths: AppPaths,
     settings: Settings,
     bubbles: Vec<Bubble>,
+    waiting: VecDeque<Waiting>,
+    watcher: Option<Watcher>,
+    questions: u64,
+    /// Counts everything that may put the keyboard into another field. A text is only shown when nothing of that kind
+    /// happened before it was known whether its field is a password field.
+    moves: u32,
     paused: bool,
+    /// `LBF_KEYS_DRY=1`: no hooks; shows only what is posted to the window (tests).
+    dry: bool,
     tray: Option<TrayIcon>,
-    hooks: Vec<HHOOK>,
+    keyboard: Option<HHOOK>,
+    mouse: Option<HHOOK>,
     taskbar_created: u32,
 }
 
 pub fn run(paths: AppPaths) {
     let settings: Settings = cfg::load(&paths.settings_file());
-    let app = App { paths, settings, bubbles: vec![], paused: false, tray: None, hooks: vec![], taskbar_created: tray::taskbar_created_message() };
+    let app = App {
+        paths,
+        settings,
+        bubbles: vec![],
+        waiting: VecDeque::new(),
+        watcher: None,
+        questions: 0,
+        moves: 0,
+        paused: false,
+        dry: std::env::var("LBF_KEYS_DRY").is_ok_and(|v| v == "1"),
+        tray: None,
+        keyboard: None,
+        mouse: None,
+        taskbar_created: tray::taskbar_created_message(),
+    };
     let spec = WindowSpec {
         class: WINDOW_CLASS.into(),
         title: tr("app-title"),
@@ -74,6 +112,19 @@ pub fn run(paths: AppPaths) {
     }
 }
 
+fn foreground() -> HWND {
+    // SAFETY: plain query.
+    unsafe { GetForegroundWindow() }
+}
+
+/// Where the bubbles go in a work area.
+fn place(area: Rect, dpi: u32, top: bool) -> Rect {
+    let s = |v| lbf_ui::layout::scale(v, dpi);
+    let (w, h) = ((area.w * 6 / 10).max(s(400)).min(area.w), s(84));
+    let y = if top { area.y + s(24) } else { area.bottom() - h - s(24) };
+    Rect::new(area.x + (area.w - w) / 2, y, w, h)
+}
+
 // ---- hooks (keep callbacks minimal: post and return) ---------------------------
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -81,11 +132,23 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe {
         if code == HC_ACTION as i32 {
             let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let packed = (k.vkCode as usize) | ((k.scanCode as usize) << 16) | (((k.flags.0 & 1) as usize) << 30) | ((down as usize) << 31);
             let h = OVERLAY.load(Ordering::Relaxed);
-            if h != 0 {
-                let _ = PostMessageW(Some(HWND(h as *mut _)), MSG_KEY, WPARAM(packed), LPARAM(0));
+            if h != 0 && matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                // The modifiers of this moment: they may be released by the time the message is handled.
+                let held = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+                let press = Press {
+                    vk: k.vkCode,
+                    scan: k.scanCode,
+                    extended: k.flags.contains(LLKHF_EXTENDED),
+                    ctrl: held(VK_CONTROL),
+                    alt: held(VK_MENU),
+                    right_alt: held(VK_RMENU),
+                    shift: held(VK_SHIFT),
+                    win: held(VK_LWIN) || held(VK_RWIN),
+                    caps: GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0,
+                };
+                let (key, flags) = press.pack();
+                let _ = PostMessageW(Some(HWND(h as *mut _)), MSG_KEY, WPARAM(key), LPARAM(flags));
             }
         }
         CallNextHookEx(None, code, wparam, lparam)
@@ -105,72 +168,17 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     }
 }
 
-fn key_name(vk: u32, scan: u32, extended: bool) -> String {
-    let special = match vk {
-        0x08 => Some("⌫ Backspace"),
-        0x09 => Some("⇥ Tab"),
-        0x0D => Some("↵ Enter"),
-        0x1B => Some("Esc"),
-        0x20 => Some("Space"),
-        0x25 => Some("←"),
-        0x26 => Some("↑"),
-        0x27 => Some("→"),
-        0x28 => Some("↓"),
-        0x2E => Some("Del"),
-        0x5B | 0x5C => Some("Win"),
-        _ => None,
-    };
-    if let Some(s) = special {
-        return s.into();
-    }
-    if (0x70..=0x87).contains(&vk) {
-        return format!("F{}", vk - 0x6F);
-    }
-    // Localized name from the keyboard layout (e.g. "Ctrl", "F5", "Page Down").
-    let lp = ((scan as i32) << 16) | if extended { 1 << 24 } else { 0 };
-    let mut buf = [0u16; 64];
-    // SAFETY: valid buffer.
-    let n = unsafe { GetKeyNameTextW(lp, &mut buf) } as usize;
-    if n > 0 { String::from_utf16_lossy(&buf[..n]) } else { format!("0x{vk:02X}") }
+/// Whether most letters are of a right-to-left script. (A Persian sentence may start with “LBF Keys”.)
+fn mostly_rtl(s: &str) -> bool {
+    let rtl = |c: &char| matches!(*c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF);
+    let letters = s.chars().filter(|c| c.is_alphabetic());
+    letters.clone().filter(rtl).count() * 2 > letters.count()
 }
 
-fn is_modifier(vk: u32) -> bool {
-    matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
-}
-
-/// Character a key would type in the foreground window's layout (for "show typing").
-fn typed_char(vk: u32, scan: u32) -> Option<String> {
-    // SAFETY: keyboard-state and layout queries; buffer is local.
-    unsafe {
-        let fg = GetForegroundWindow();
-        let tid = GetWindowThreadProcessId(fg, None);
-        let hkl = GetKeyboardLayout(tid);
-        let mut state = [0u8; 256];
-        for k in [0x10usize, 0x14] {
-            state[k] = (GetKeyState(k as i32) as u16 & 0x81) as u8;
-        }
-        let mut buf = [0u16; 8];
-        let n = ToUnicodeEx(vk, scan, &state, &mut buf, 4, Some(hkl));
-        (n > 0).then(|| String::from_utf16_lossy(&buf[..n as usize])).filter(|s| s.chars().all(|c| !c.is_control()))
-    }
-}
-
-/// True when the focused control is a password box (never show typing then).
-fn password_focused() -> bool {
-    // SAFETY: GUI-thread info query of the foreground thread.
-    unsafe {
-        let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-        let fg = GetForegroundWindow();
-        let tid = GetWindowThreadProcessId(fg, None);
-        if GetGUIThreadInfo(tid, &mut gi).is_err() || gi.hwndFocus.is_invalid() {
-            return false;
-        }
-        (GetWindowLongW(gi.hwndFocus, GWL_STYLE) as u32 & 0x20/*ES_PASSWORD*/) != 0 && {
-            let mut cls = [0u16; 32];
-            let n = GetClassNameW(gi.hwndFocus, &mut cls) as usize;
-            String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("edit")
-        }
-    }
+/// Whether typed text may be shown: only when its field is known not to be a password field, and the keyboard was still in
+/// that field (`same_field`) when this was found out.
+fn may_show(field: Field, same_field: bool) -> bool {
+    field == Field::Other && same_field
 }
 
 impl App {
@@ -197,54 +205,115 @@ impl App {
         w.invalidate();
     }
 
-    fn on_key(&mut self, w: Win, packed: usize) {
-        let vk = (packed & 0xFFFF) as u32;
-        let scan = ((packed >> 16) & 0x3FFF) as u32;
-        let extended = packed & (1 << 30) != 0;
-        let down = packed & (1 << 31) != 0;
-        if !down || self.paused || is_modifier(vk) {
+    fn on_key(&mut self, w: Win, p: Press) {
+        if self.paused {
             return;
         }
-        // SAFETY: async key-state queries.
-        let held = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } < 0;
-        let (ctrl, alt, shift, win) = (held(VK_CONTROL), held(VK_MENU), held(VK_SHIFT), held(VK_LWIN) || held(VK_RWIN));
-        let combo = ctrl || alt || win;
-        if !combo {
-            let printable = !matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x21..=0x28 | 0x2D | 0x2E | 0x70..=0x87);
-            if printable {
-                if self.settings.show_typing
-                    && !password_focused()
-                    && let Some(c) = typed_char(vk, scan)
-                {
-                    self.push(w, c, true);
-                }
-                return;
+        let fg = foreground();
+        // SAFETY: plain query.
+        let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(fg, None)) };
+        let Some(shown) = press::show(&p, layout) else { return };
+        let question = match &shown {
+            Shown::Typed(_) if !self.settings.show_typing => return,
+            Shown::Typed(_) => {
+                self.questions += 1;
+                Some(self.questions)
             }
+            Shown::Key(_) => {
+                // Tab, Enter, a shortcut… Backspace and the arrows stay in the field, but it does no harm.
+                self.moves = self.moves.wrapping_add(1);
+                None
+            }
+        };
+        self.waiting.push_back(Waiting { question, shown, moves: self.moves, fg });
+        match question {
+            Some(n) if self.dry => self.answered(w, n, Field::Other),
+            Some(n) => {
+                self.watcher.get_or_insert_with(|| Watcher::start(w.handle(), MSG_FIELD)).ask(n);
+                w.set_timer(TIMER_FIELD, 1500);
+            }
+            None => self.show_ready(w),
         }
-        let mut parts = Vec::new();
-        if ctrl {
-            parts.push("Ctrl".to_string());
-        }
-        if alt {
-            parts.push("Alt".to_string());
-        }
-        if shift && (combo || !(0x30..=0x5A).contains(&vk)) {
-            parts.push("Shift".to_string());
-        }
-        if win {
-            parts.push("Win".to_string());
-        }
-        parts.push(key_name(vk, scan, extended));
-        self.push(w, parts.join(" + "), false);
     }
 
-    fn place(&self, w: Win) {
-        let (cx, cy) = window::cursor_pos();
-        let area = window::work_area_at(cx, cy);
-        let width = (area.w * 6 / 10).max(w.s(400));
-        let h = w.s(84);
-        let y = if self.settings.top { area.y + w.s(24) } else { area.bottom() - h - w.s(24) };
-        w.set_bounds(Rect::new(area.x + (area.w - width) / 2, y, width, h));
+    /// The answer for a typed character.
+    fn answered(&mut self, w: Win, n: u64, field: Field) {
+        if let Some(i) = self.waiting.iter().position(|x| x.question == Some(n)) {
+            let x = &mut self.waiting[i];
+            if may_show(field, x.moves == self.moves && x.fg == foreground()) {
+                x.question = None;
+            } else {
+                self.waiting.remove(i);
+            }
+        }
+        self.show_ready(w);
+    }
+
+    /// Shows what does not have to wait any more.
+    fn show_ready(&mut self, w: Win) {
+        if self.waiting.front().is_some_and(|x| x.question.is_none()) {
+            self.place(w, false);
+        }
+        while let Some(x) = self.waiting.pop_front_if(|x| x.question.is_none()) {
+            match x.shown {
+                Shown::Key(t) => self.push(w, t, false),
+                Shown::Typed(t) => self.push(w, t, true),
+            }
+        }
+        if self.waiting.is_empty() {
+            w.kill_timer(TIMER_FIELD);
+        }
+    }
+
+    /// Hooks exist only while they are needed: not while paused, and the one for the mouse only for mouse buttons and for
+    /// typed text (a click may lead into a password field).
+    fn sync_hooks(&mut self) {
+        let on = !self.paused && !self.dry;
+        let (key, mouse) = (on, on && (self.settings.show_mouse || self.settings.show_typing));
+        // SAFETY: global low-level hooks owned by this process; removed here or in on_destroy.
+        unsafe {
+            let hinst = GetModuleHandleW(None).ok().map(|h| h.into());
+            if key && self.keyboard.is_none() {
+                self.keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0).ok();
+            }
+            if mouse && self.mouse.is_none() {
+                self.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0).ok();
+            }
+            for h in [if key { None } else { self.keyboard.take() }, if mouse { None } else { self.mouse.take() }].into_iter().flatten() {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        }
+    }
+
+    /// Moves the overlay to the screen where things happen: that of the active window, or of the mouse after a click.
+    fn place(&self, w: Win, at_mouse: bool) {
+        let (mut x, mut y) = window::cursor_pos();
+        let fg = foreground();
+        let mut r = RECT::default();
+        // SAFETY: plain window queries.
+        if !at_mouse && unsafe { !IsIconic(fg).as_bool() && GetWindowRect(fg, &mut r).is_ok() } {
+            (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        }
+        let area = window::work_area_at(x, y);
+        // Twice: another screen may have another scale.
+        for _ in 0..2 {
+            let r = place(area, w.dpi(), self.settings.top);
+            let mut now = RECT::default();
+            // SAFETY: our own window.
+            let _ = unsafe { GetWindowRect(w.hwnd, &mut now) };
+            if (now.left, now.top, now.right, now.bottom) != (r.x, r.y, r.right(), r.bottom()) {
+                w.set_bounds(r);
+            }
+        }
+    }
+
+    fn say_started(&mut self, w: Win) {
+        self.place(w, false);
+        self.push(w, tr(if self.settings.show_typing { "started-typing" } else { "started" }), false);
+    }
+
+    fn tip(&self) -> String {
+        tr(if self.paused { "tray-tip-paused" } else { "tray-tip" })
     }
 
     fn paint(&self, w: Win, dc: HDC) {
@@ -255,40 +324,56 @@ impl App {
             FillRect(dc, &RECT { left: 0, top: 0, right: r.w, bottom: r.h }, key);
             let _ = DeleteObject(HGDIOBJ(key.0));
             let face = lbf_win::wide("Segoe UI Semibold");
-            let font = CreateFontW(
-                -w.s(26),
-                0,
-                0,
-                0,
-                600,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_TT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                windows::core::PCWSTR(face.as_ptr()),
-            );
-            let oldf = SelectObject(dc, HGDIOBJ(font.0));
+            // Measure bubbles, then lay them out centred.
+            let texts: Vec<Vec<u16>> = self.bubbles.iter().map(|b| b.text.encode_utf16().collect()).collect();
+            let pad = w.s(18);
+            let measure = |texts: &[Vec<u16>]| -> Vec<i32> {
+                texts
+                    .iter()
+                    .map(|t| {
+                        let mut sz = windows::Win32::Foundation::SIZE::default();
+                        let _ = GetTextExtentPoint32W(dc, t, &mut sz);
+                        sz.cx + pad * 2
+                    })
+                    .collect()
+            };
+            let font = |size: i32| {
+                CreateFontW(
+                    -size,
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_TT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    windows::core::PCWSTR(face.as_ptr()),
+                )
+            };
+            let mut normal = font(w.s(26));
+            let oldf = SelectObject(dc, HGDIOBJ(normal.0));
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x00FF_FFFF));
             let bg = CreateSolidBrush(COLORREF(0x0028_2828));
             let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0050_5050));
             let ob = SelectObject(dc, HGDIOBJ(bg.0));
             let op = SelectObject(dc, HGDIOBJ(pen.0));
-            // Measure bubbles, then lay them out centred.
-            let texts: Vec<Vec<u16>> = self.bubbles.iter().map(|b| b.text.encode_utf16().collect()).collect();
-            let pad = w.s(18);
-            let widths: Vec<i32> = texts
-                .iter()
-                .map(|t| {
-                    let mut sz = windows::Win32::Foundation::SIZE::default();
-                    let _ = GetTextExtentPoint32W(dc, t, &mut sz);
-                    sz.cx + pad * 2
-                })
-                .collect();
+            let mut widths = measure(&texts);
+            // One that is wider than the window gets smaller letters.
+            let room = r.w - w.s(20) - pad * 2;
+            let widest = widths.iter().max().copied().unwrap_or(0) - pad * 2;
+            if widest > room && widest > 0 {
+                let small = font((w.s(26) * room / widest).max(w.s(12)));
+                SelectObject(dc, HGDIOBJ(small.0));
+                let _ = DeleteObject(HGDIOBJ(normal.0));
+                normal = small;
+                widths = measure(&texts);
+            }
             let gap = w.s(10);
             // Drop the oldest bubbles that do not fit.
             let mut first = 0;
@@ -303,7 +388,8 @@ impl App {
                 let _ = RoundRect(dc, x, top, x + bw, bottom, w.s(16), w.s(16));
                 let mut rc = RECT { left: x, top, right: x + bw, bottom };
                 let mut tt = t.clone();
-                DrawTextW(dc, &mut tt, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                let rtl = if mostly_rtl(&String::from_utf16_lossy(t)) { DT_RTLREADING } else { DRAW_TEXT_FORMAT(0) };
+                DrawTextW(dc, &mut tt, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | rtl);
                 x += bw + gap;
             }
             SelectObject(dc, ob);
@@ -311,7 +397,7 @@ impl App {
             SelectObject(dc, oldf);
             let _ = DeleteObject(HGDIOBJ(bg.0));
             let _ = DeleteObject(HGDIOBJ(pen.0));
-            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteObject(HGDIOBJ(normal.0));
         }
     }
 
@@ -327,17 +413,39 @@ impl App {
         ];
         let refs: Vec<tray::MenuItem> = items.iter().map(|i| i.as_ref().map(|(id, s)| (*id, s.as_str()))).collect();
         match tray::popup_menu(w.hwnd, &refs) {
-            Some(MENU_PAUSE) => self.paused = !self.paused,
-            Some(MENU_TYPING) => self.settings.show_typing = !self.settings.show_typing,
-            Some(MENU_MOUSE) => self.settings.show_mouse = !self.settings.show_mouse,
+            Some(MENU_PAUSE) => {
+                self.paused = !self.paused;
+                self.sync_hooks();
+                self.waiting.clear();
+                if let Some(t) = &self.tray {
+                    t.update(None, Some(&self.tip()));
+                }
+            }
+            Some(MENU_TYPING) => {
+                self.settings.show_typing = !self.settings.show_typing;
+                self.changed();
+            }
+            Some(MENU_MOUSE) => {
+                self.settings.show_mouse = !self.settings.show_mouse;
+                self.changed();
+            }
             Some(MENU_TOP) => {
                 self.settings.top = !self.settings.top;
-                self.place(w);
+                self.place(w, false);
+                self.changed();
             }
             Some(MENU_EXIT) => w.close(),
             _ => {}
         }
-        let _ = cfg::save(&self.paths.settings_file(), &self.settings);
+    }
+
+    fn changed(&mut self) {
+        self.sync_hooks();
+        if cfg::save(&self.paths.settings_file(), &self.settings).is_err()
+            && let Some(t) = &self.tray
+        {
+            t.notify(&tr("app-title"), &tr("not-saved"));
+        }
     }
 }
 
@@ -351,26 +459,19 @@ impl Handler for App {
             let ex =
                 GetWindowLongW(w.hwnd, GWL_EXSTYLE) as u32 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0;
             SetWindowLongW(w.hwnd, GWL_EXSTYLE, ex as i32);
+            // “Ctrl + ←” reads from left to right in every language.
+            w.keep_ltr();
             let _ = SetLayeredWindowAttributes(w.hwnd, KEY_COLOR, 235, LWA_COLORKEY | LWA_ALPHA);
         }
         OVERLAY.store(w.hwnd.0 as isize, Ordering::Relaxed);
-        // SAFETY: global low-level hooks owned by this process; removed in on_destroy.
-        unsafe {
-            let hinst = GetModuleHandleW(None).ok().map(|h| h.into());
-            if let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), hinst, 0) {
-                self.hooks.push(h);
-            }
-            if let Ok(h) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0) {
-                self.hooks.push(h);
-            }
-        }
-        self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &tr("tray-tip")));
-        self.place(w);
+        self.sync_hooks();
+        self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &self.tip()));
+        self.place(w, false);
         // SAFETY: show without activating.
         unsafe {
             let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
         }
-        self.push(w, tr("started"), false);
+        self.say_started(w);
     }
 
     fn on_message(&mut self, w: Win, msg: u32, _wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
@@ -393,27 +494,56 @@ impl Handler for App {
 
     fn on_app(&mut self, w: Win, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         match msg {
-            MSG_KEY => self.on_key(w, wparam.0),
-            MSG_MOUSE if self.settings.show_mouse && !self.paused => {
+            MSG_KEY => self.on_key(w, Press::unpack(wparam.0, lparam.0)),
+            MSG_FIELD => {
+                // SAFETY: posted by the `Watcher` with this type.
+                let (n, field) = unsafe { lbf_ui::post::take::<(u64, Field)>(lparam) };
+                self.answered(w, n, field);
+            }
+            MSG_MOUSE if !self.paused => {
+                if wparam.0 as u32 != WM_MOUSEWHEEL {
+                    self.moves = self.moves.wrapping_add(1);
+                }
+                if !self.settings.show_mouse {
+                    return;
+                }
                 let key = match wparam.0 as u32 {
                     WM_LBUTTONDOWN => "mouse-left",
                     WM_RBUTTONDOWN => "mouse-right",
                     WM_MBUTTONDOWN => "mouse-middle",
                     _ => "mouse-wheel",
                 };
+                self.place(w, true);
                 self.push(w, tr(key), false);
             }
             MSG_TRAY => {
-                if matches!((lparam.0 & 0xFFFF) as u32, 0x007B | 0x0205 | 0x0400 | 0x0202) {
+                // Each click arrives as WM_xBUTTONUP too; the second one would open the menu again after it was closed.
+                if matches!((lparam.0 & 0xFFFF) as u32, 0x007B | 0x0400 | 0x0401) {
                     self.menu(w);
                 }
             }
-            m if m == self.taskbar_created => self.tray = Some(TrayIcon::add(w.hwnd, 1, MSG_TRAY, window::app_icon(true, w.dpi()), &tr("tray-tip"))),
+            // Explorer started anew. (A new `TrayIcon` in place of the old one would be removed by it.)
+            m if m == self.taskbar_created => {
+                if let Some(t) = &self.tray {
+                    t.readd(window::app_icon(true, w.dpi()), &self.tip());
+                }
+            }
             _ => {}
         }
     }
 
-    fn on_timer(&mut self, w: Win, _id: usize) {
+    /// Started a second time: show that it is running, and where to end it.
+    fn on_forwarded_args(&mut self, w: Win, _args: Vec<String>) {
+        self.say_started(w);
+    }
+
+    fn on_timer(&mut self, w: Win, id: usize) {
+        if id == TIMER_FIELD {
+            // No answer: not shown.
+            self.waiting.retain(|x| x.question.is_none());
+            self.show_ready(w);
+            return;
+        }
         let before = self.bubbles.len();
         self.bubbles.retain(|b| b.at.elapsed() < SHOW_FOR);
         if self.bubbles.is_empty() {
@@ -426,12 +556,39 @@ impl Handler for App {
 
     fn on_destroy(&mut self, _w: Win) {
         OVERLAY.store(0, Ordering::Relaxed);
-        for h in self.hooks.drain(..) {
-            // SAFETY: unhooking our own hooks.
-            unsafe {
-                let _ = UnhookWindowsHookEx(h);
-            }
-        }
+        self.paused = true;
+        self.sync_hooks();
         self.tray = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_text_is_shown_only_when_it_is_known_to_be_harmless() {
+        assert!(may_show(Field::Other, true));
+        // Asked after Tab was pressed: the answer is about the next field.
+        assert!(!may_show(Field::Other, false));
+        for f in [Field::Password, Field::Unknown] {
+            assert!(!may_show(f, true) && !may_show(f, false));
+        }
+    }
+
+    #[test]
+    fn reading_direction() {
+        assert!(mostly_rtl("LBF Keys کلیدهای شما را نمایش می‌دهد") && mostly_rtl("✎ سلام"));
+        assert!(!mostly_rtl("Ctrl + ←") && !mostly_rtl("✎ hello س") && !mostly_rtl("←"));
+    }
+
+    #[test]
+    fn bubbles_stay_on_their_screen() {
+        // The second screen, left of the first one.
+        let area = Rect::new(-1280, 100, 1280, 680);
+        assert_eq!(place(area, 96, false), Rect::new(-1024, 672, 768, 84));
+        assert_eq!(place(area, 96, true), Rect::new(-1024, 124, 768, 84));
+        let r = place(Rect::new(0, 0, 800, 560), 240, false);
+        assert!(r.x >= 0 && r.right() <= 800 && r.bottom() <= 560);
     }
 }

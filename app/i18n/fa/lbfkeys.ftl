@@ -1,5 +1,6 @@
 app-title = LBF Keys
 tray-tip = LBF Keys — نمایش کلیدها
+tray-tip-paused = LBF Keys — متوقف
 menu-pause = توقف
 menu-resume = ادامه
 menu-typing = نمایش متن تایپ‌شده
@@ -12,3 +13,5 @@ mouse-right = کلیک راست
 mouse-middle = کلیک وسط
 mouse-wheel = چرخ موس
 started = LBF Keys کلیدهای شما را نمایش می‌دهد. برای توقف یا خروج روی نماد کنار ساعت راست‌کلیک کنید.
+started-typing = LBF Keys هر چه تایپ کنید نمایش می‌دهد. برای توقف یا خروج روی نماد کنار ساعت راست‌کلیک کنید.
+not-saved = تنظیمات ذخیره نشد.

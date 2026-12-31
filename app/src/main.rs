@@ -6,7 +6,9 @@
 //! is off by default and never shown while a password field has focus.
 #![windows_subsystem = "windows"]
 
+mod field;
 mod overlay;
+mod press;
 
 use lbf_core::{AppPaths, CommonSettings, ToolInfo, settings as cfg, single_instance};
 
@@ -24,7 +26,9 @@ fn main() {
     lbf_core::crash::install(TOOL, &paths);
     let instance = single_instance::SingleInstance::acquire(TOOL.id);
     if !instance.is_primary() {
-        return; // already showing keys
+        // Already showing keys; it says so.
+        single_instance::forward_to_primary(WINDOW_CLASS, &["--show".to_string()]);
+        return;
     }
     let _com = lbf_win::com::ComGuard::sta();
     lbf_ui::init(common.theme);

@@ -1,5 +1,6 @@
 app-title = LBF Keys
 tray-tip = LBF Keys — showing keystrokes
+tray-tip-paused = LBF Keys — paused
 menu-pause = Pause
 menu-resume = Resume
 menu-typing = Show typed text
@@ -12,3 +13,5 @@ mouse-right = Right click
 mouse-middle = Middle click
 mouse-wheel = Wheel
 started = LBF Keys is showing your keystrokes. Right-click the tray icon to pause or exit.
+started-typing = LBF Keys is showing everything you type. Right-click the tray icon to pause or exit.
+not-saved = The settings could not be saved.
