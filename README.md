@@ -22,4 +22,15 @@ Portable: download the zip from [Releases](https://github.com/LBF-Tools/lbf-keys
 `lbfkeys.exe`. The program is not signed yet, so Windows SmartScreen may warn on first start; `SHA256SUMS` on the release
 page lets you check the download. Some antivirus programs are suspicious of every program that has a keyboard hook.
 
+## Uninstall
+
+1. Right-click the tray icon and choose **Exit**.
+2. Delete the folder you extracted it to.
+3. To delete your settings and data too, delete `%APPDATA%\LBF\keys` and `%LOCALAPPDATA%\LBF\keys`, as far as they exist.
+
+With a file named `portable` next to the program, its data is in the `data` folder there instead. Preferences shared by all LBF
+tools are in `%APPDATA%\LBF\common.toml`.
+
+[Code signing policy](https://github.com/LBF-Tools/.github/blob/main/CODE_SIGNING.md) · [Privacy](https://github.com/LBF-Tools/.github/blob/main/PRIVACY.md)
+
 MIT License.
